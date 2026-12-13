@@ -24,3 +24,17 @@ dialog{width:min(440px,calc(100vw - 28px));max-height:calc(100dvh - 36px);overfl
 
 /* Поисковая фильтрация: display:flex у строк не должен отменять hidden. */
 [hidden]{display:none!important}
+
+.tools,.counter{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tools{margin:12px 0 20px;justify-content:space-between}
+.tools button,.counter button{padding:10px 13px;border-radius:14px;background:var(--surface-2);color:var(--text);font-size:14px;font-weight:600;min-height:42px}
+.tools button:first-child,.counter button:last-child:not(:disabled){background:var(--accent);color:var(--accent-ink)}
+.counter button:disabled{opacity:.55}
+.stock-row{flex-wrap:wrap;padding:16px 0}
+.stock-row[hidden]{display:none}
+.counter{width:100%;font-size:14px}
+.counter button:last-child{margin-left:auto}
+.counter b{min-width:52px;text-align:center}
+.item-name{overflow-wrap:anywhere}
+#dialogForm textarea{width:100%;padding:12px;border:1px solid var(--line);border-radius:14px;background:var(--surface-2);color:var(--text);font:inherit;font-size:16px}
+.shopping-row .item-detail{color:var(--success);font-weight:600}
