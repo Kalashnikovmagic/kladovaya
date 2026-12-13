@@ -1,5 +1,5 @@
 'use strict';
-
+/* Кладовая 4.0 — локальный учёт запасов */
 /* Кладовая 3.0.6 — покупки, ручной контроль запасов и каталог. */
 const STORAGE_KEY = 'kladovaya:v3';
 const CATEGORIES = [
@@ -19,13 +19,13 @@ function normalize(data) {
     version:3,
     products:products.filter(p=>p && p.id && p.name).map(p=>({
       id:String(p.id), name:String(p.name), category:CATEGORIES.includes(p.category)?p.category:'Прочее',
-      unit:String(p.unit||''), tracked:!!p.tracked, stockStatus:p.stockStatus==='low'?'low':'available',
+      unit:String(p.unit||''), tracked:!!p.tracked, stockStatus:p.stockStatus==='low'?'low':'available', balance:Number.isInteger(p.balance)&&p.balance>=0?p.balance:null,
       favorite:!!p.favorite, purchaseCount:Math.max(0,Number(p.purchaseCount)||0),
       createdAt:p.createdAt||dateNow(), updatedAt:p.updatedAt||dateNow()
     })),
     items:items.filter(i=>i && i.id && i.productId).map(i=>({
       id:String(i.id), productId:String(i.productId), quantity:String(i.quantity||''),
-      note:String(i.note||''), done:!!i.done, createdAt:i.createdAt||dateNow(), doneAt:i.doneAt||null
+      note:String(i.note||''), done:!!i.done, createdAt:i.createdAt||dateNow(), doneAt:i.doneAt||null, credited:Number(i.credited)||0,
     })),
     settings:{theme:['system','light','dark'].includes(data.settings?.theme)?data.settings.theme:'system'},
     categoryOrder:[...CATEGORIES]
@@ -95,7 +95,7 @@ let suggestionOpen=false;
 let collapsedDone=true;
 const collapsedCategories=new Set();
 function save(){
-  try { localStorage.setItem(STORAGE_KEY,JSON.stringify(db)); }
+  try { localStorage.setItem(STORAGE_KEY,JSON.stringify(db)); return true; }
   catch(e){ toast('Не удалось сохранить данные. Сделай резервную копию.'); console.error(e); }
 }
 function toast(message){
@@ -146,6 +146,16 @@ function addToList(p, quantity='', note=''){
 }
 function markDone(item, done){
   const p=product(item.productId);
+  if(!p||item.done===done)return;
+  if(!done && activeItems().some(i=>i.productId===p.id))return toast('Уже есть в покупках');
+  if(p.tracked){
+    if(done){
+      const m=item.quantity.trim().match(/^(\d+)\s*(?:шт|уп)?\.?$/i);
+      item.credited=m?Number(m[1]):item.quantity.trim()?0:1;
+      p.balance=item.credited?(p.balance??0)+item.credited:null;
+    }else if(p.balance!=null)p.balance=Math.max(0,p.balance-(item.credited||0));
+  }
+
   item.done=done; item.doneAt=done?dateNow():null;
   if(p?.tracked) p.stockStatus=done?'available':'low';
   if(p) p.purchaseCount=Math.max(0,p.purchaseCount+(done?1:-1));
@@ -156,8 +166,8 @@ function markLow(id){
   p.stockStatus=p.stockStatus==='low'?'available':'low';
   if(p.stockStatus==='low') { addToList(p); save(); }
   else {
-    const pending=activeItems().find(i=>i.productId===p.id);
-    if(pending) db.items=db.items.filter(i=>i.id!==pending.id);
+    if(p.balance===0)p.balance=null;
+
     save();
   }
   render();
@@ -169,7 +179,7 @@ function showDialog(html, onSubmit){
   form.addEventListener('submit',e=>{
     e.preventDefault(); const action=e.submitter?.value||'save';
     if(action==='cancel'){dlg.close();return;}
-    if(!form.reportValidity())return;
+    if(action!=='delete'&&!form.reportValidity())return;
     dlg.close();onSubmit?.(action,form);
   });
   dlg.showModal();
@@ -183,6 +193,7 @@ function productFields(p=null, initialName=''){
     <label>Категория<select name="category">${CATEGORIES.map(c=>`<option ${c===selectedCategory?'selected':''}>${esc(c)}</option>`).join('')}</select></label>
   <label>Единица измерения по умолчанию <span class="optional">необязательно</span><input name="unit" maxlength="20" value="${esc(p?.unit||'')}" placeholder="кг, л, упаковка, шт."></label>
   <label class="switch-line"><span><b>Отслеживать в запасах</b><small>Товар появится в разделе «Запасы»</small></span><input type="checkbox" name="tracked" ${p?.tracked?'checked':''}></label>
+  <label>Остаток в штуках или упаковках<input name="balance" type="number" min="0" max="999999" step="1" inputmode="numeric" placeholder="Не считаю" value="${p?.balance??''}"></label>
   <label class="switch-line"><span><b>В избранное</b><small>Быстрое добавление в покупки</small></span><input type="checkbox" name="favorite" ${p?.favorite?'checked':''}></label>
   <div class="dialog-actions"><button class="button secondary" value="cancel" formnovalidate>Отмена</button><button class="button primary" value="save">Сохранить</button></div>`;
 }
@@ -194,6 +205,8 @@ function saveProductForm(form,p=null,addAfter=false){
     p=addProduct(name,{category:form.elements.category.value,unit:form.elements.unit.value.trim(),track:form.elements.tracked.checked,favorite:form.elements.favorite.checked});
     if(addAfter) addToList(p);
   }
+  p.balance=form.elements.balance.value===''?null:Number(form.elements.balance.value);
+  if(p.balance!=null&&(!p.id||p.tracked||form.elements.balance.value!==form.elements.balance.defaultValue)){p.tracked=true;p.stockStatus=p.balance?'available':'low';if(!p.balance&&!activeItems().some(i=>i.productId===p.id))addToList(p);}
   save();render();toast(p.name+' сохранён');
 }
 function openNewProduct(name='',addAfter=false){
@@ -230,8 +243,9 @@ function editListItem(item){
   showDialog(`<div class="dialog-head"><div><span class="eyebrow">ПОКУПКА</span><h2>${esc(p.name)}</h2></div><button class="close-dialog" value="cancel" formnovalidate>×</button></div>
     <label>Количество<input name="quantity" maxlength="50" value="${esc(item.quantity)}" placeholder="Например, 2 шт."></label>
     <label>Комментарий<input name="note" maxlength="120" value="${esc(item.note)}" placeholder="Уточнение"></label>
-    <div class="dialog-actions split"><button class="button danger" value="delete" formnovalidate>Удалить</button><span></span><button class="button secondary" value="cancel" formnovalidate>Отмена</button><button class="button primary" value="save">Сохранить</button></div>`,
-    (action,form)=>{if(action==='delete')removeFromList(item.id);else{item.quantity=form.elements.quantity.value.trim();item.note=form.elements.note.value.trim();save();render();}});
+    <label class="switch-line">Отслеживать в запасах<input name="tracked" type="checkbox" ${p.tracked?'checked':''}></label>
+    <div class="dialog-actions split"><button class="button danger" type="button" data-remove-item="${item.id}" formnovalidate>Удалить</button><span></span><button class="button secondary" value="cancel" formnovalidate>Отмена</button><button class="button primary" value="save">Сохранить</button></div>`,
+    (action,form)=>{if(action==='delete')removeFromList(item.id);else{p.tracked=form.elements.tracked.checked;item.quantity=form.elements.quantity.value.trim();item.note=form.elements.note.value.trim();save();render();}});
 }
 function categoryGroups(items){
   const groups=new Map();
@@ -243,9 +257,10 @@ function renderShopping(){
   const count=pending.length;
   const suggestions=db.products.filter(p=>p.favorite).slice(0,8);
   $('#app').innerHTML=`
-    <section class="welcome"><div><p class="eyebrow">ТВОЙ ДОМ, ТВОЙ СПИСОК</p><h1>Покупки<span class="count-bubble">${count}</span></h1><p class="muted">${count? 'Всё необходимое — в одном месте.':'Пока ничего покупать не нужно.'}</p></div></section>
+    <section class="welcome"><div><p class="eyebrow">СПИСОК НА СЕГОДНЯ</p><h1>Покупки<span class="count-bubble">${count}</span></h1><p class="muted">${count? 'Отделов в списке · '+categoryGroups(pending).length:'Пока ничего покупать не нужно.'}</p></div></section>
     <form id="quickAdd" class="quick-add"><input id="quickInput" name="name" autocomplete="off" placeholder="Что нужно купить?" aria-label="Название покупки"><button class="add-button" aria-label="Добавить">+</button></form>
     <div id="quickSuggestions" class="suggestions" hidden></div>
+    <div class="tools"><button data-batch>＋ Добавить списком</button><button data-copy>Копировать</button></div>
     ${suggestions.length? `<section class="shortcut-section"><div class="section-heading"><h2>Избранное</h2></div><div class="favorite-chips">${suggestions.map(p=>`<button class="favorite-chip" data-add-product="${p.id}">＋ ${esc(p.name)}</button>`).join('')}</div></section>`:''}
     ${pending.length?categoryGroups(pending).map(([cat,items])=>`<section class="list-section"><button class="category-heading" data-collapse="${esc(cat)}"><span>${esc(cat)}</span><span class="category-meta">${items.length} <span>${collapsedCategories.has(cat)?'＋':'−'}</span></span></button>${collapsedCategories.has(cat)?'':`<div class="item-list">${items.map(renderListRow).join('')}</div>`}</section>`).join(''):`<div class="empty-state"><div class="empty-icon">✓</div><h2>Список свободен</h2><p>Добавь покупку в строке выше или отметь товар как заканчивающийся в запасах.</p></div>`}
     ${done.length?`<section class="done-section"><button class="done-heading" id="toggleDone"><span>Куплено</span><span class="done-count">${done.length} <span>${collapsedDone?'＋':'−'}</span></span></button>${collapsedDone?'':`<div class="item-list done-list">${done.sort((a,b)=>(b.doneAt||'').localeCompare(a.doneAt||'')).map(renderListRow).join('')}</div><button class="text-button clear-done" id="clearDone">Очистить купленное</button>`}</section>`:''}
@@ -273,8 +288,9 @@ function renderStock(){
   const low=tracked.filter(p=>p.stockStatus==='low');
   $('#app').innerHTML=`<section class="welcome"><div><p class="eyebrow">РУЧНОЙ КОНТРОЛЬ</p><h1>Запасы</h1><p class="muted">${tracked.length} товаров под наблюдением · ${low.length} заканчиваются</p></div></section>
     <form id="stockSearch" class="search-bar"><span>⌕</span><input name="q" placeholder="Найти в запасах" value="${esc(query)}"></form>
-    ${tracked.filter(p=>p.name.toLocaleLowerCase('ru').includes(query.toLocaleLowerCase('ru'))).length?tracked.filter(p=>p.name.toLocaleLowerCase('ru').includes(query.toLocaleLowerCase('ru'))).map(p=>`<article class="stock-row"><div class="stock-symbol">${p.stockStatus==='low'?'!':'✓'}</div><button class="item-main" data-edit-product="${p.id}"><span class="item-name">${esc(p.name)}</span><span class="item-detail">${esc(p.category)}</span></button><button class="status-pill ${p.stockStatus==='low'?'low':'ok'}" data-toggle-stock="${p.id}">${p.stockStatus==='low'?'Заканчивается':'Есть'}</button></article>`).join(''):`<div class="empty-state"><div class="empty-icon">▣</div><h2>${tracked.length?'Ничего не найдено':'Пока нет отслеживаемых товаров'}</h2><p>${tracked.length?'Попробуй изменить поисковый запрос.':'Добавляй товары в каталог и включай для них отслеживание запасов.'}</p><button class="button primary" data-go-catalog>Открыть каталог</button></div>`}`;
+    ${tracked.length?tracked.map(p=>`<article class="stock-row"><div class="stock-symbol">${p.stockStatus==='low'?'!':'✓'}</div><button class="item-main" data-edit-product="${p.id}"><span class="item-name">${esc(p.name)}</span><span class="item-detail">${esc(p.category)}</span></button><button class="status-pill ${p.stockStatus==='low'?'low':'ok'}" data-toggle-stock="${p.id}">${p.stockStatus==='low'?'Заканчивается':'Есть'}</button><div class="counter"><button aria-label="Уменьшить" data-step="-1" data-id="${p.id}" ${!p.balance?'disabled':''}>−</button><b>${p.balance??"—"} шт.</b><button aria-label="Увеличить" data-step="1" data-id="${p.id}">＋</button><button data-buy="${p.id}" ${activeItems().some(i=>i.productId===p.id)?"disabled":""}>${activeItems().some(i=>i.productId===p.id)?"В покупках":"В покупки"}</button></div></article>`).join(''):`<div class="empty-state"><div class="empty-icon">▣</div><h2>${tracked.length?'Ничего не найдено':'Пока нет отслеживаемых товаров'}</h2><p>${tracked.length?'Попробуй изменить поисковый запрос.':'Добавляй товары в каталог и включай для них отслеживание запасов.'}</p><button class="button primary" data-go-catalog>Открыть каталог</button></div>`}`;
   $('#stockSearch').addEventListener('submit',e=>e.preventDefault());
+  $('#stockSearch').insertAdjacentHTML('beforebegin','<div class="tools"><button data-home>＋ Добавить в запасы</button></div>');
   $('#stockSearch [name="q"]').addEventListener('input',e=>{
     query=e.target.value.toLocaleLowerCase('ru');
     const rows=[...$('#app').querySelectorAll('.stock-row')];
@@ -284,6 +300,7 @@ function renderStock(){
     if(!empty){empty=document.createElement('p');empty.id='stockNoResults';empty.className='muted';empty.textContent='Ничего не найдено';$('#app').append(empty);}
     empty.hidden=shown>0||rows.length===0;
   });
+  if(query)$('#stockSearch [name=q]').dispatchEvent(new Event('input'));
 }
 function renderCatalog(){
   const q=query.toLocaleLowerCase('ru');
@@ -323,7 +340,7 @@ function renderSettings(){
     <section class="settings-card"><h2>Внешний вид</h2><p>Тема приложения</p><div class="theme-options">${[['system','Как на телефоне'],['light','Светлая'],['dark','Тёмная']].map(([v,t])=>`<button class="${db.settings.theme===v?'selected':''}" data-theme="${v}">${t}</button>`).join('')}</div></section>
     <section class="settings-card"><h2>Резервная копия</h2><p>Сохрани файл, чтобы перенести каталог, запасы и список на другой телефон или восстановить их позже.</p><button class="settings-action" id="exportBackup">↓ Скачать резервную копию</button><button class="settings-action" id="importBackup">↑ Восстановить из файла</button></section>
     <section class="settings-card"><h2>Данные приложения</h2><p>Кладовая не отправляет данные на сервер. Удаление данных браузера может стереть локальную базу — регулярно сохраняй резервную копию.</p><button class="settings-action danger-text" id="resetData">Сбросить данные приложения</button></section>
-    <p class="version-note">Кладовая · версия 3.0.7</p>`;
+    <p class="version-note">Кладовая · версия 4.0.0</p>`;
 }
 function render(){
   const titles={shopping:'Покупки',stock:'Запасы',catalog:'Каталог',settings:'Настройки'};
@@ -339,7 +356,7 @@ function exportBackup(){
 }
 function importBackup(file){
   const reader=new FileReader();reader.onload=()=>{
-    try{const payload=JSON.parse(reader.result);const incoming=normalize(payload.data||payload);if(!Array.isArray(incoming.products)||!Array.isArray(incoming.items))throw new Error('bad');
+    try{const payload=JSON.parse(reader.result);const src=payload.data||payload;if(!Array.isArray(src.products)||!Array.isArray(src.items))throw Error();const incoming=normalize(payload.data||payload);if(!Array.isArray(incoming.products)||!Array.isArray(incoming.items))throw new Error('bad');
       if(!confirm('Заменить текущие данные содержимым резервной копии?'))return;
       db=incoming;save();render();toast('Данные восстановлены');
     }catch(e){toast('Не удалось прочитать эту копию');}
@@ -362,7 +379,7 @@ document.addEventListener('click',e=>{
   const create=e.target.closest('[data-create-name]');if(create){openAddItem(create.dataset.createName);$('#quickSuggestions').hidden=true;return;}
   const collapse=e.target.closest('[data-collapse]');if(collapse){const c=collapse.dataset.collapse;collapsedCategories.has(c)?collapsedCategories.delete(c):collapsedCategories.add(c);render();return;}
   if(e.target.closest('[data-go-catalog]')){activeTab='catalog';render();return;}
-  const theme=e.target.closest('[data-theme]');if(theme){db.settings.theme=theme.dataset.theme;save();render();return;}
+  const theme=e.target.closest('button[data-theme]');if(theme){db.settings.theme=theme.dataset.theme;save();render();return;}
 });
 $('#settingsShortcut').addEventListener('click',()=>{activeTab='settings';render();});
 $('#app').addEventListener('click',e=>{
@@ -371,6 +388,38 @@ $('#app').addEventListener('click',e=>{
   if(e.target.id==='resetData'&&confirm('Удалить каталог, запасы и список покупок на этом устройстве? Сначала сохрани резервную копию, если данные могут понадобиться.')){db=defaultDB();save();render();toast('Данные очищены');}
 });
 $('#backupFile').addEventListener('change',e=>{const file=e.target.files[0];if(file)importBackup(file);e.target.value='';});
+function mergeList(raw){
+  const rows=raw.trim().split(/\r?\n/).filter(x=>x.trim()).map(line=>{
+    let [name,quantity='',category='']=line.split('|').map(v=>v.trim());
+    return {name,quantity,category};
+  });
+  if(!rows.length||rows.length>500||rows.some(r=>!r.name||r.name.length>150||r.quantity.length>50))return toast('Проверь список и названия');
+  let count=0;
+  for(const r of rows){
+    let p=findProduct(r.name);
+    if(!p){p=addProduct(r.name,{track:true,category:CATEGORIES.includes(r.category)?r.category:guessCategory(r.name)});p.balance=0;p.stockStatus='low'}
+    if(activeItems().some(i=>i.productId===p.id))continue;
+    db.items.push({id:uid(),productId:p.id,quantity:r.quantity,note:'',done:false,createdAt:dateNow(),doneAt:null});count++;
+  }
+  if(save()){render();toast('Добавлено: '+count+' · Пропущено: '+(rows.length-count))}
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button');if(!b)return;
+  const d=b.dataset;
+  if(d.removeItem){$('#dialog').close();removeFromList(d.removeItem);return}
+  if('batch' in d){
+    showDialog('<h2>Добавить списком</h2><label>Открыть файл .txt<input type="file" accept=".txt,text/plain" id="listFile"></label><label>Или вставить по одному товару на строку<textarea required rows="6" name="lines" placeholder="Молоко | 2 шт | Молочные продукты"></textarea></label><p class="muted">Новые товары будут отслеживаться. Совпадения в покупках пропустим.</p><div class="dialog-actions"><button value="cancel" class="button secondary" formnovalidate>Отмена</button><button class="button primary">Добавить</button></div>',(_,f)=>mergeList(f.elements.lines.value));
+    $('#listFile').onchange=async ev=>{const file=ev.target.files[0];if(file)$('#dialogForm textarea').value=await file.text()};
+  }
+  if('copy' in d)navigator.clipboard.writeText(activeItems().map(i=>[product(i.productId).name,i.quantity,product(i.productId).category].join(' | ')).join('\n')).then(()=>toast('Список скопирован'),()=>toast('Нет доступа к буферу'));
+  if('home' in d){openNewProduct();$('#dialogForm [name=tracked]').checked=true}
+  if(d.buy){addToList(product(d.buy),'1 шт');render()}
+  if(d.step){
+    const p=product(d.id);p.balance=Math.max(0,(p.balance??0)+Number(d.step));p.stockStatus=p.balance?'available':'low';
+    if(!p.balance&&!activeItems().some(i=>i.productId===p.id))addToList(p,'1 шт');
+    save();render()
+  }
+});
 render();
 
 /* Обновление PWA: как в Kalashnikov — заметная плашка и явная кнопка. */
