@@ -19,13 +19,13 @@ function normalize(data) {
     version:3,
     products:products.filter(p=>p && p.id && p.name).map(p=>({
       id:String(p.id), name:String(p.name), category:CATEGORIES.includes(p.category)?p.category:'Прочее',
-      unit:String(p.unit||''), tracked:!!p.tracked, stockStatus:p.stockStatus==='low'?'low':'available', balance:Number.isInteger(p.balance)&&p.balance>=0?p.balance:null,
+      unit:String(p.unit||''), tracked:!!p.tracked,simple:!!p.simple,link:typeof p.link?.name==='string'&&Number.isInteger(p.link.portion)&&p.link.portion>0?p.link:undefined, stockStatus:p.stockStatus==='low'?'low':'available', balance:Number.isInteger(p.balance)&&p.balance>=0?p.balance:null,
       favorite:!!p.favorite, purchaseCount:Math.max(0,Number(p.purchaseCount)||0), min:Number.isInteger(p.min)&&p.min>0?p.min:0, expiry:validDate(p.expiry)?p.expiry:'', lastQty:String(p.lastQty||''),
       createdAt:p.createdAt||dateNow(), updatedAt:p.updatedAt||dateNow()
     })),
     items:items.filter(i=>i && i.id && i.productId).map(i=>({
       id:String(i.id), productId:String(i.productId), quantity:String(i.quantity||''),
-      note:String(i.note||''), done:!!i.done, createdAt:i.createdAt||dateNow(), doneAt:i.doneAt||null, credited:Number(i.credited)||0, auto:!!i.auto, previousLow:!!i.previousLow, priorUnknown:!!i.priorUnknown,
+      note:String(i.note||''), done:!!i.done, createdAt:i.createdAt||dateNow(), doneAt:i.doneAt||null, credited:Number(i.credited)||0, auto:!!i.auto, previousLow:!!i.previousLow, wasEmpty:!!i.wasEmpty,priorUnknown:!!i.priorUnknown,
     })),
     settings:{theme:['system','light','dark'].includes(data.settings?.theme)?data.settings.theme:'system'},
     categoryOrder:[...CATEGORIES]
@@ -88,6 +88,58 @@ function loadDB(){
   } catch(e){console.error('Не удалось прочитать локальные данные',e);}
   return defaultDB();
 }
+function mode(p){return !p?.tracked?'once':p.simple?'simple':'count'}
+function modes(p){return `<label>Как учитывать<select name="method">${[['count','По количеству'],['simple','Есть / Мало / Нет'],['once','Только в покупках']].map(([k,t])=>`<option value="${k}" ${mode(p)===k?'selected':''}>${t}</option>`).join('')}</select></label>`}
+function applyMode(p,m){
+  p.tracked=m!=='once';p.simple=m==='simple';
+  if(m!=='count')delete p.link;
+  if(p.simple&&p.balance===0)p.stockStatus='low';
+}
+function refreshFields(form){
+  const m=form.elements.method?.value;
+  for(const name of ['balance','min','foodName','portion','expiry']){
+    const el=form.elements[name];if(!el)continue;
+    el.disabled=name==='expiry'?m==='once':m!=='count';el.closest('label').hidden=el.disabled;
+  }
+}
+function diary(){
+  try{
+    const w=JSON.parse(localStorage.getItem('zh_weeks'));if(!w)return null;
+    const rows=[];
+    for(const week of Object.values(w))for(const [date,day] of Object.entries(week.days||{}))
+      for(const row of day.food||[])if(row.id&&row.n)rows.push({key:date+'|'+row.id,name:row.n});
+    return rows;
+  }catch{return null}
+}
+function matches(rows,name){
+  const seen=new Map();
+  return rows.filter(r=>keyName(r.name)===keyName(name)).map(r=>{
+    const n=(seen.get(r.key)||0)+1;seen.set(r.key,n);return r.key+'|'+n
+  })
+}
+function connect(p,name,portion){
+  if(!name||mode(p)!=='count'){delete p.link;return}
+  if(p.link?.name===name&&p.link.portion===portion)return;
+  const rows=diary();
+  p.link={name,portion,ledger:rows?Object.fromEntries(matches(rows,name).map(k=>[k,0])):null}
+}
+function syncFood(){
+  if(!db.products.some(p=>p.link)||document.querySelector('dialog[open]'))return;
+  const rows=diary();if(!rows)return;
+  let changed=false,net=0;
+  for(const p of db.products){
+    const l=p.link;if(!l||mode(p)!=='count'||p.balance==null)continue;
+    const keys=new Set(matches(rows,l.name));
+    if(!l.ledger){l.ledger=Object.fromEntries([...keys].map(k=>[k,0]));changed=true;continue}
+    const before=p.balance;
+    for(const [k,n] of Object.entries(l.ledger))if(!keys.has(k)){p.balance+=n;delete l.ledger[k];changed=true}
+    for(const k of keys)if(!Object.hasOwn(l.ledger,k)){
+      const n=Math.min(p.balance,l.portion);p.balance-=n;l.ledger[k]=n;changed=true
+    }
+    if(before!==p.balance){net+=before-p.balance;p.stockStatus=need(p)?'low':'available';reconcile(p)}
+  }
+  if(changed&&save()){render();if(net)toast('Kalashnikov · '+(net>0?'списано ':'возвращено ')+Math.abs(net)+' шт.')}
+}
 function validDate(v){return typeof v==='string'&&/^\d{4}-\d\d-\d\d$/.test(v)&&Number.isFinite(Date.parse(v))}
 function days(p){
   if(!validDate(p.expiry)||p.balance===0)return Infinity;
@@ -99,7 +151,7 @@ function expiryText(p){
   return n<0?'Срок истёк':n===0?'Срок до сегодня':n===1?'Срок до завтра':'До '+p.expiry.split('-').reverse().join('.');
 }
 function pendingFor(p){return activeItems().find(i=>i.productId===p.id)}
-function need(p){return p.balance!=null&&p.balance<=(p.min||0)}
+function need(p){return !p.simple&&p.balance!=null&&p.balance<=(p.min||0)}
 function reconcile(p,request=true){
   const row=pendingFor(p);
   if(p.tracked&&p.stockStatus==='low'){
@@ -172,11 +224,14 @@ function markDone(item, done){
     item.priorUnknown=p.balance==null;item.previousLow=p.stockStatus==='low';
     item.auto=false;
     const m=item.quantity.trim().match(/^(\d{1,6})\s*(?:шт|уп|пач(?:ка|ки|ек)|упаков(?:ка|ки|ок))?\.?$/i);
-    item.credited=p.tracked?(m?Number(m[1]):item.quantity.trim()?0:1):0;
+    item.wasEmpty=p.balance===0;
+    if(p.simple)p.balance=null;
+    item.credited=p.tracked&&!p.simple?(m?Number(m[1]):item.quantity.trim()?0:1):0;
     p.lastQty=item.quantity||'1 шт';
     if(item.credited)p.balance=(p.balance??0)+item.credited;
     if(inStore)trip.add(item.id);
   }else{
+    if(p.simple&&item.wasEmpty)p.balance=0;
     if(item.credited&&p.balance!=null)p.balance=Math.max(0,p.balance-item.credited);
     if(item.priorUnknown&&p.balance===0)p.balance=null;trip.delete(item.id);
   }
@@ -184,7 +239,7 @@ function markDone(item, done){
   if(p.tracked&&(!done||item.credited||p.balance==null))p.stockStatus=(need(p)||(!done&&item.previousLow))?'low':'available';
   if(p) p.purchaseCount=Math.max(0,p.purchaseCount+(done?1:-1));
   const saved=save();render();
-  if(done&&saved)offerUndo(item,p.tracked&&!item.credited?'Куплено · уточни остаток':'Куплено');
+  if(done&&saved)offerUndo(item,p.tracked&&!p.simple&&!item.credited?'Куплено · уточни остаток':'Куплено');
 }
 function offerUndo(item,label){
   toast(label);const el=$('#toast'),b=document.createElement('button');b.textContent='Отменить';el.append(b);
@@ -193,6 +248,12 @@ function offerUndo(item,label){
 }
 function markLow(id){
   const p=product(id); if(!p||!p.tracked)return;
+  if(p.simple){
+    p.balance=p.balance===0?null:p.stockStatus==='low'?0:null;
+    p.stockStatus=p.balance===0||p.stockStatus==='available'?'low':'available';
+    if(p.balance===0)p.expiry='';
+    reconcile(p);save();render();return
+  }
   if(need(p)){openEditProduct(p);return}
   p.stockStatus=p.stockStatus==='low'?'available':'low';reconcile(p);save();
 
@@ -206,7 +267,12 @@ function markLow(id){
 function removeFromList(id){db.items=db.items.filter(i=>i.id!==id);save();render();}
 function showDialog(html, onSubmit){
   const dlg=$('#dialog'), old=$('#dialogForm'), form=old.cloneNode(false); old.replaceWith(form);
-  form.innerHTML=html;
+  form.innerHTML=html;refreshFields(form);
+  if(form.elements.foodName)form.elements.foodName.onfocus=()=>{
+    const rows=diary();
+    form.querySelector('#meals').innerHTML=[...new Set((rows||[]).map(r=>r.name))].slice(-100).map(n=>`<option value="${esc(n)}"></option>`).join('');
+    if(!rows)form.elements.foodName.nextElementSibling.textContent='Дневник здесь не виден. Открой оба приложения в одном браузере. До подключения списаний не будет.';
+  };form.onchange=()=>refreshFields(form);
   form.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.tagName==='INPUT'&&e.target.type!=='file'){e.preventDefault();form.requestSubmit(form.querySelector('.button.primary'))}});
   form.addEventListener('submit',e=>{
     e.preventDefault(); const action=e.submitter?.value||'save';
@@ -225,27 +291,32 @@ function productFields(p=null, initialName=''){
   <label>Название<input name="name" required maxlength="150" value="${esc(p?.name||initialName)}" placeholder="Например, молоко" autocomplete="off"></label>
     <label>Категория<select name="category">${CATEGORIES.map(c=>`<option ${c===selectedCategory?'selected':''}>${esc(c)}</option>`).join('')}</select></label>
   <input type="hidden" name="unit" value="${esc(p?.unit)}">
-  <label class="switch-line"><span><b>Отслеживать в запасах</b><small>Товар появится в разделе «Запасы»</small></span><input type="checkbox" name="tracked" ${p?.tracked?'checked':''}></label>
+  ${modes(p)}
   <label>Остаток в штуках или упаковках<input name="balance" type="number" min="0" max="999999" step="1" inputmode="numeric" placeholder="Не считаю" value="${p?.balance??''}"></label>
   <label>Добавлять в покупки, когда осталось<input type="number" name="min" min="0" max="99999" inputmode="numeric" value="${p?.min||0}"><small>0 — когда закончится. Считаем в штуках или упаковках.</small></label>
   <label>Ближайший срок годности<input type="date" name="expiry" value="${esc(p?.expiry)}"></label>
+  <label>Kalashnikov · точное название записи<input name="foodName" maxlength="250" list="meals" placeholder="Без связи" value="${esc(p?.link?.name)}"><small>Новые записи в этом браузере будут списываться при открытии Кладовой. Введи текущий остаток.</small></label>
+  <label>Штук на одну запись<input name="portion" type="number" min="1" max="999" value="${p?.link?.portion||1}"></label>
+  <datalist id="meals">${p?.link?[...new Set((diary()||[]).map(r=>r.name))].slice(-100).map(n=>`<option value="${esc(n)}"></option>`).join(''):''}</datalist>
   <label class="switch-line"><span><b>В избранное</b><small>Быстрое добавление в покупки</small></span><input type="checkbox" name="favorite" ${p?.favorite?'checked':''}></label>
   <div class="dialog-actions"><button class="button secondary" value="cancel" formnovalidate>Отмена</button><button class="button primary" value="save">Сохранить</button></div>`;
 }
 function saveProductForm(form,p=null,addAfter=false){
   const name=form.elements.name.value.trim(); const existing=findProduct(name);
   if(existing && existing.id!==p?.id){toast('Такой товар уже есть в каталоге');return;}
-  if(p){Object.assign(p,{name,category:form.elements.category.value,unit:form.elements.unit.value.trim(),tracked:form.elements.tracked.checked,favorite:form.elements.favorite.checked,updatedAt:dateNow()});}
+  if(p){Object.assign(p,{name,category:form.elements.category.value,unit:form.elements.unit.value.trim(),tracked:form.elements.method.value!=='once',favorite:form.elements.favorite.checked,updatedAt:dateNow()});}
   else {
-    p=addProduct(name,{category:form.elements.category.value,unit:form.elements.unit.value.trim(),track:form.elements.tracked.checked,favorite:form.elements.favorite.checked});
+    p=addProduct(name,{category:form.elements.category.value,unit:form.elements.unit.value.trim(),track:form.elements.method.value!=='once',favorite:form.elements.favorite.checked});
     if(addAfter) addToList(p);
   }
-  const f=form.elements,old=p.balance,oldMin=p.min||0;
+  const f=form.elements;applyMode(p,f.method.value);
+  connect(p,f.foodName.value.trim(),Number(f.portion.value)||1);
+  const old=p.balance,oldMin=p.min||0;
   p.min=Number(f.min.value);p.expiry=f.expiry.value;
-  p.balance=f.balance.value===''?null:Number(f.balance.value);
+  p.balance=f.balance.value===''?(p.link?0:null):Number(f.balance.value);
   const changed=(old??null)!==p.balance||oldMin!==p.min;
-  if((changed&&p.balance!=null)||(p.expiry&&f.expiry.defaultValue!==p.expiry))p.tracked=true;
-  if(changed&&p.balance!=null)p.stockStatus=need(p)?'low':'available';
+
+  if(!p.simple&&changed&&p.balance!=null)p.stockStatus=need(p)?'low':'available';
   if(p.balance===0)p.expiry='';
   reconcile(p,changed);
   save();render();toast(p.name+' сохранён');
@@ -263,21 +334,22 @@ function openAddItem(name=''){
     <label>Товар<input name="name" required maxlength="150" value="${esc(options.name)}" list="productOptions" autocomplete="off"><datalist id="productOptions">${db.products.map(p=>`<option value="${esc(p.name)}"></option>`).join('')}</datalist></label>
     <label>Количество <span class="optional">необязательно</span><input name="quantity" maxlength="50" value="${esc(match?.lastQty)}" placeholder="Например, 2 шт"></label>
     <label>Комментарий <span class="optional">необязательно</span><input name="note" maxlength="120" placeholder="Марка, вкус, уточнение"></label>
-    <label class="switch-line"><span><b>Отслеживать в запасах</b><small>Для счётчика укажи число упаковок. Без количества прибавится одна.</small></span><input type="checkbox" name="tracked" ${options.tracked?'checked':''}></label>
+    ${modes(options)}
     <label>Категория<select name="category">${CATEGORIES.map(c=>`<option ${c===options.category?'selected':''}>${esc(c)}</option>`).join('')}</select></label>
     <div class="dialog-actions"><button class="button secondary" value="cancel" formnovalidate>Отмена</button><button class="button primary" value="save">Добавить</button></div>`,
     (action,form)=>{
       const name=form.elements.name.value.trim();let p=findProduct(name);
       if(p&&pendingFor(p)){editListItem(pendingFor(p));return}
-      if(!p)p=addProduct(name,{category:form.elements.category.value,track:form.elements.tracked.checked});
-      else {p.category=form.elements.category.value;p.tracked=form.elements.tracked.checked;if(!p.tracked)reconcile(p,false);p.updatedAt=dateNow();}
+      if(!p)p=addProduct(name,{category:form.elements.category.value,track:form.elements.method.value!=='once'});
+      else {p.category=form.elements.category.value;p.tracked=form.elements.method.value!=='once';if(!p.tracked)reconcile(p,false);p.updatedAt=dateNow();}
+      applyMode(p,form.elements.method.value);
       addToList(p,form.elements.quantity.value,form.elements.note.value);save();render();
     });
   const input=$('#dialogForm [name="name"]');
   input?.addEventListener('input',()=>{
     const p=findProduct(input.value);const cat=p?.category||guessCategory(input.value);
     const category=$('#dialogForm [name="category"]');if(category)category.value=p?.category||cat;
-    const track=$('#dialogForm [name="tracked"]');if(track)track.checked=p?p.tracked:false;
+    $('#dialogForm [name=method]').value=mode(p);refreshFields($('#dialogForm'));
     $('#dialogForm [name=quantity]').value=p?.lastQty||'';
   });
 }
@@ -286,9 +358,9 @@ function editListItem(item){
   showDialog(`<div class="dialog-head"><div><span class="eyebrow">ПОКУПКА</span><h2>${esc(p.name)}</h2></div><button class="close-dialog" value="cancel" formnovalidate>×</button></div>
     <label>Количество<input name="quantity" maxlength="50" value="${esc(item.quantity)}" placeholder="Например, 2 шт."></label>
     <label>Комментарий<input name="note" maxlength="120" value="${esc(item.note)}" placeholder="Уточнение"></label>
-    <label class="switch-line">Отслеживать в запасах<input name="tracked" type="checkbox" ${p.tracked?'checked':''}></label>
+    ${modes(p)}
     <div class="dialog-actions split"><button class="button danger" type="button" data-remove-item="${item.id}" formnovalidate>Удалить</button><span></span><button class="button secondary" value="cancel" formnovalidate>Отмена</button><button class="button primary" value="save">Сохранить</button></div>`,
-    (action,form)=>{if(action==='delete')removeFromList(item.id);else{item.auto=false;p.tracked=form.elements.tracked.checked;item.quantity=form.elements.quantity.value.trim();item.note=form.elements.note.value.trim();save();render();}});
+    (action,form)=>{if(action==='delete')removeFromList(item.id);else{item.auto=false;applyMode(p,form.elements.method.value);item.quantity=form.elements.quantity.value.trim();item.note=form.elements.note.value.trim();save();render();}});
 }
 function categoryGroups(items){
   const groups=new Map();
@@ -339,7 +411,7 @@ function renderStock(){
     <button class="item-main" data-edit-product="${p.id}"><span class="item-name">${esc(p.name)}</span><span class="item-detail">${esc(p.category)}${p.min?' · мин. '+p.min:''}</span>
     ${expiryText(p)?`<small class="${days(p)<=3?'urgent':''}">${expiryText(p)}</small>`:''}</button>
     <button class="status-pill ${p.stockStatus==='low'?'low':'ok'}" data-toggle-stock="${p.id}">${p.balance===0?'Нет':p.stockStatus==='low'?'Мало':'Есть'}</button>
-    <div class="counter"><button aria-label="Уменьшить" data-step="-1" data-id="${p.id}" ${!p.balance?'disabled':''}>−</button><button class="amount" data-edit-product="${p.id}">${p.balance==null?'Указать':p.balance+' шт.'}</button><button aria-label="Увеличить" data-step="1" data-id="${p.id}">＋</button>
+    <div class="counter">${p.simple?`<small>Нажми статус для смены</small>`:`<button aria-label="Уменьшить" data-step="-1" data-id="${p.id}" ${!p.balance?'disabled':''}>−</button><button class="amount" data-edit-product="${p.id}">${p.balance==null?'Указать':p.balance+' шт.'}</button><button aria-label="Увеличить" data-step="1" data-id="${p.id}">＋</button>`}
     ${pendingFor(p)?`<button data-edit-item="${pendingFor(p).id}">В списке</button>`:`<button data-buy="${p.id}">В покупки</button>`}</div></article>`).join('')}</div>
     ${rows.length?'':`<div class="empty-state">${stockFilter==='all'?'Добавь товар и укажи, сколько осталось дома.':stockFilter==='soon'?'Нет отмеченных сроков, которые истекли или наступят в ближайшие три дня.':'Нет товаров с низким остатком.'}</div>`}`;
   $('#stockSearch').addEventListener('submit',e=>e.preventDefault());
@@ -393,7 +465,7 @@ function renderSettings(){
     <section class="settings-card"><h2>Внешний вид</h2><p>Тема приложения</p><div class="theme-options">${[['system','Как на телефоне'],['light','Светлая'],['dark','Тёмная']].map(([v,t])=>`<button class="${db.settings.theme===v?'selected':''}" data-theme="${v}">${t}</button>`).join('')}</div></section>
     <section class="settings-card"><h2>Резервная копия</h2><p>Сохрани файл, чтобы перенести каталог, запасы и список на другой телефон или восстановить их позже.</p><button class="settings-action" id="exportBackup">↓ Скачать резервную копию</button><button class="settings-action" id="importBackup">↑ Восстановить из файла</button></section>
     <section class="settings-card"><h2>Данные приложения</h2><p>Кладовая не отправляет данные на сервер. Удаление данных браузера может стереть локальную базу — регулярно сохраняй резервную копию.</p><button class="settings-action danger-text" id="resetData">Сбросить данные приложения</button></section>
-    <p class="version-note">Кладовая · версия 4.1.0</p>`;
+    <p class="version-note">Кладовая · версия 4.2.0</p>`;
 }
 function render(){
   const titles={shopping:'Покупки',stock:'Запасы',catalog:'Каталог',settings:'Настройки'};
@@ -468,7 +540,7 @@ document.addEventListener('click',e=>{
     $('#listFile').onchange=async ev=>{const file=ev.target.files[0];if(file)$('#dialogForm textarea').value=await file.text()};
   }
   if('copy' in d)navigator.clipboard.writeText(activeItems().map(i=>[product(i.productId).name,i.quantity,product(i.productId).category].join(' | ')).join('\n')).then(()=>toast('Список скопирован'),()=>toast('Нет доступа к буферу'));
-  if('home' in d){openNewProduct();$('#dialogForm [name=tracked]').checked=true}
+  if('home' in d){openNewProduct();$('#dialogForm [name=method]').value='count';refreshFields($('#dialogForm'))}
   if(d.filter){stockFilter=d.filter;query='';render();return}
   if(d.buy){const p=product(d.buy);addToList(p,p.lastQty||'1 шт');render()}
   if(d.step){
@@ -478,7 +550,10 @@ document.addEventListener('click',e=>{
     save();render()
   }
 });
-render();
+render();syncFood();
+window.addEventListener('storage',e=>{if(e.key==='zh_weeks')syncFood()});
+window.addEventListener('focus',syncFood);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncFood()});
 
 /* Обновление PWA: как в Kalashnikov — заметная плашка и явная кнопка. */
 if ('serviceWorker' in navigator) {
