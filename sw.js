@@ -1,11 +1,11 @@
-const CACHE = 'kladovaya-v3-shell-9';
+const CACHE = 'kladovaya-v4-shell-1';
 const CACHE_PREFIX = 'kladovaya-';
 const ASSETS = ['./', './index.html', './style.css', './app.js', './manifest.webmanifest',
   './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', event => {
   // Новая версия ждёт нажатия «Обновить» в интерфейсе приложения.
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS)));
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS.map(path=>new Request(path,{cache:"reload"})))));
 });
 
 self.addEventListener('activate', event => {
@@ -23,9 +23,9 @@ self.addEventListener('message', event => {
 });
 
 self.addEventListener('fetch', event => {
-  if (event.request.method !== 'GET' || new URL(event.request.url).origin !== self.location.origin) return;
+  if (event.request.method !== 'GET' || !event.request.url.startsWith(self.registration.scope)) return;
   event.respondWith(
-    fetch(event.request).then(response => {
+    fetch(event.request,{cache:'no-cache'}).then(response => {
       if (response.ok) {
         const copy = response.clone();
         caches.open(CACHE).then(cache => cache.put(event.request, copy));
